@@ -125,6 +125,7 @@ fn renders_controls_and_drives_input_add_duplicate_and_remove() -> Result<(), St
         "https://www.twitch.tv/shroud"
     );
 
+    rt.frame(rt.double_click_interval + 0.1);
     rt.click("slot-1");
     rt.frame(1.0 / 60.0);
     rt.click("add-name-input");
@@ -205,7 +206,7 @@ fn add_dialog_places_name_errors_under_name_field_and_keeps_notice_in_bounds() -
     assert_eq!(rt.state.add_error, Some(AddFavoriteError::NameTooLong));
 
     rt.click("add-cancel-btn");
-    rt.frame(1.0 / 60.0);
+    rt.frame(rt.double_click_interval + 0.1);
     rt.click("slot-0");
     rt.frame(1.0 / 60.0);
 
@@ -445,5 +446,50 @@ fn unreadable_settings_are_preserved_and_startup_notice_arms_wake() -> Result<()
             .as_ref()
             .is_some_and(|n| { n.kind == NoticeKind::Error && n.text.contains("settings.json") })
     );
+    Ok(())
+}
+
+#[test]
+fn double_click_on_add_saves_once_and_keeps_dialog_closed() -> Result<(), String> {
+    let settings_path = temp_settings_path("double-click-add");
+    let app = build_app_with(
+        Settings::default(),
+        Some(settings_path),
+        "streamlink".to_owned(),
+        None,
+    );
+    let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    rt.click("slot-0");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.add_dialog_open);
+
+    rt.click("add-name-input");
+    type_text(&mut rt, "Shroud");
+    rt.click("add-channel-input");
+    type_text(&mut rt, "shroud");
+
+    let (add_x, add_y) = rt.find("add-confirm-btn").ok_or("add-confirm-btn bounds")?;
+    rt.pointer_down(add_x, add_y);
+    rt.pointer_up(add_x, add_y);
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.add_dialog_open);
+    assert_eq!(rt.state.settings.quick_streams.len(), 1);
+
+    rt.frame(rt.double_click_interval - 0.05);
+
+    rt.pointer_down(add_x, add_y);
+    rt.pointer_up(add_x, add_y);
+    rt.frame(1.0 / 60.0);
+
+    assert!(!rt.state.add_dialog_open);
+    assert_eq!(rt.state.settings.quick_streams.len(), 1);
+
+    rt.frame(rt.double_click_interval + 0.1);
+    rt.click("slot-1");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.add_dialog_open);
     Ok(())
 }

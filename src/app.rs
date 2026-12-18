@@ -81,14 +81,14 @@ impl Playback {
         matches!(self, Self::Playing { .. })
     }
 
-    fn stop_blocking(&mut self) {
+    fn take_session(&mut self) -> Option<StreamSession> {
         match std::mem::replace(self, Self::Idle) {
             Self::Starting { session, .. }
             | Self::Playing {
                 session: Some(session),
                 ..
-            } => session.stop_blocking(),
-            Self::Idle | Self::Playing { session: None, .. } => {}
+            } => Some(session),
+            Self::Idle | Self::Playing { session: None, .. } => None,
         }
     }
 }
@@ -113,7 +113,7 @@ pub struct State {
     kit: Kit,
     settings_path: Option<PathBuf>,
     settings_unreadable: bool,
-    initial_error: Option<String>,
+    settings_error: Option<String>,
     streamlink_bin: String,
     pub settings: Settings,
     pub caps: Option<StreamlinkCaps>,
@@ -121,11 +121,13 @@ pub struct State {
     pub channel_input: TextEdit,
     quality_select: SelectState,
     pub playback: Playback,
+    stopping: Vec<StreamSession>,
     next_session_id: u64,
     status_check: Latest<Result<Vec<(Channel, StreamStatus)>, String>>,
     status_refresh: StatusRefresh,
     pub notice: Option<Notice>,
     pub add_dialog_open: bool,
+    add_dialog_closed_at: Option<f64>,
     pub add_name: TextEdit,
     pub add_channel: TextEdit,
     pub add_error: Option<AddFavoriteError>,
@@ -138,14 +140,14 @@ impl State {
         settings: Settings,
         settings_path: Option<PathBuf>,
         streamlink_bin: String,
-        initial_error: Option<String>,
+        settings_error: Option<String>,
     ) -> Self {
         Self {
             handle,
             kit: streamflow_kit(),
             settings_path,
-            settings_unreadable: initial_error.is_some(),
-            initial_error,
+            settings_unreadable: settings_error.is_some(),
+            settings_error,
             streamlink_bin,
             settings,
             caps: None,
@@ -153,11 +155,13 @@ impl State {
             channel_input: TextEdit::default(),
             quality_select: SelectState::default(),
             playback: Playback::Idle,
+            stopping: Vec::new(),
             next_session_id: 0,
             status_check: Latest::default(),
             status_refresh: StatusRefresh::Idle,
             notice: None,
             add_dialog_open: false,
+            add_dialog_closed_at: None,
             add_name: TextEdit::default(),
             add_channel: TextEdit::default(),
             add_error: None,
@@ -248,6 +252,15 @@ impl State {
         self.start_channel(channel, tx);
     }
 
+    fn retire_playback(&mut self) {
+        if let Some(session) = self.playback.take_session() {
+            session.stop();
+            if !session.has_exited() {
+                self.stopping.push(session);
+            }
+        }
+    }
+
     pub fn start_channel(&mut self, channel: Channel, tx: &mut Tx) {
         if self.settings.is_offline(&channel) {
             self.show_notice(
@@ -271,7 +284,7 @@ impl State {
         };
 
         self.pending_start = None;
-        self.playback = Playback::Idle;
+        self.retire_playback();
 
         self.next_session_id = self.next_session_id.wrapping_add(1);
         let session_id = self.next_session_id;
@@ -310,7 +323,7 @@ impl State {
         if self.playback.is_idle() {
             return;
         }
-        self.playback = Playback::Idle;
+        self.retire_playback();
         self.show_notice("Stream stopped.", NoticeKind::Info, tx);
     }
 
@@ -322,11 +335,11 @@ impl State {
         match event {
             StreamEvent::Playing => self.promote_to_playing(tx),
             StreamEvent::Ended => {
-                self.playback = Playback::Idle;
+                self.retire_playback();
                 self.show_notice("Stream ended.", NoticeKind::Info, tx);
             }
             StreamEvent::Failed(line) => {
-                self.playback = Playback::Idle;
+                self.retire_playback();
                 self.show_notice(line, NoticeKind::Error, tx);
             }
         }
@@ -364,9 +377,17 @@ impl State {
         }
     }
 
+    fn slot_press_suppressed(&self, tx: &Tx) -> bool {
+        self.add_dialog_closed_at
+            .is_some_and(|closed_at| tx.clock() - closed_at <= tx.double_click_interval())
+    }
+
     fn click_favorite(&mut self, index: usize, tx: &mut Tx) {
+        if self.slot_press_suppressed(tx) {
+            return;
+        }
         let Some(stream) = self.settings.quick_streams.get(index).cloned() else {
-            self.open_add_dialog();
+            self.open_add_dialog(tx);
             return;
         };
         let Some(channel) = stream.channel() else {
@@ -381,16 +402,20 @@ impl State {
         self.start_channel(channel, tx);
     }
 
-    fn open_add_dialog(&mut self) {
+    fn open_add_dialog(&mut self, tx: &Tx) {
+        if self.slot_press_suppressed(tx) {
+            return;
+        }
         self.add_dialog_open = true;
         self.add_name = TextEdit::default();
         self.add_channel = TextEdit::default();
         self.add_error = None;
     }
 
-    fn close_add_dialog(&mut self) {
+    fn close_add_dialog(&mut self, tx: &Tx) {
         self.add_dialog_open = false;
         self.add_error = None;
+        self.add_dialog_closed_at = Some(tx.clock());
     }
 
     fn confirm_add_favorite(&mut self, tx: &mut Tx) {
@@ -398,7 +423,7 @@ impl State {
         let input = self.add_channel.text.clone();
         match self.settings.add_favorite(&name, &input) {
             Ok(saved) => {
-                self.close_add_dialog();
+                self.close_add_dialog(tx);
                 if let Err(err) = self.persist_settings() {
                     self.show_notice(err, NoticeKind::Error, tx);
                 } else {
@@ -511,14 +536,15 @@ fn demo_favorites() -> Vec<SavedStream> {
 
 fn scene_idle(state: &mut State) {
     state.settings = Settings::default();
-    state.playback = Playback::Idle;
+    state.retire_playback();
     state.pending_start = None;
     state.caps = Some(StreamlinkCaps::Available {
         supports_proxy: true,
     });
-    state.initial_error = None;
+    state.settings_error = None;
     state.notice = None;
     state.add_dialog_open = false;
+    state.add_dialog_closed_at = None;
 }
 
 fn scene_favorites(state: &mut State) {
@@ -564,7 +590,9 @@ fn setup(state: &mut State, waker: Waker) {
 fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
 
-    if let Some(err) = state.initial_error.take() {
+    state.stopping.retain(|session| !session.has_exited());
+
+    if let Some(err) = state.settings_error.take() {
         state.show_notice(err, NoticeKind::Error, tx);
         changed = true;
     }
@@ -585,22 +613,27 @@ fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
 }
 
 fn on_quit(state: &mut State, _tx: &mut Tx) {
-    state.playback.stop_blocking();
+    if let Some(session) = state.playback.take_session() {
+        session.stop_blocking();
+    }
+    for session in state.stopping.drain(..) {
+        session.stop_blocking();
+    }
 }
 
 pub fn build_app() -> App<State> {
-    let (settings, initial_error) = match Settings::load() {
+    let (settings, settings_error) = match Settings::load() {
         Ok(settings) => (settings, None),
         Err(err) => (Settings::default(), Some(err)),
     };
-    build_app_with(settings, None, DEFAULT_BIN.to_owned(), initial_error)
+    build_app_with(settings, None, DEFAULT_BIN.to_owned(), settings_error)
 }
 
 pub fn build_app_with(
     settings: Settings,
     settings_path: Option<PathBuf>,
     streamlink_bin: String,
-    initial_error: Option<String>,
+    settings_error: Option<String>,
 ) -> App<State> {
     let mut spec = AppSpec::without_init("StreamFlow", WINDOW_SIZE, view);
     spec.scenes = SCENES;
@@ -618,7 +651,7 @@ pub fn build_app_with(
             settings,
             settings_path,
             streamlink_bin,
-            initial_error,
+            settings_error,
         )
     })
     .window_options(
@@ -850,7 +883,7 @@ fn view_empty_favorite_slot(index: usize, k: &Kit) -> El {
         .fill(k.c.layer_01)
         .hover_fill(k.c.surface_hover)
         .border(1.0, k.c.border_base)
-        .on_press(|s: &mut State| s.open_add_dialog())
+        .on_press(|s: &mut State, tx: &mut Tx| s.open_add_dialog(tx))
         .child(text("+").font(k.ty.body_medium).color(k.c.text_muted))
         .child(text("Add stream").font(k.ty.small).color(k.c.text_muted))
 }
@@ -1028,24 +1061,13 @@ fn view_notice(notice: &Notice, k: &Kit) -> El {
 }
 
 fn build_add_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
-    let name_error = state
-        .add_error
-        .filter(|err| {
-            matches!(
-                err,
-                AddFavoriteError::EmptyName | AddFavoriteError::NameTooLong
-            )
-        })
-        .map(|err| err.to_string());
-    let channel_error = state
-        .add_error
-        .filter(|err| {
-            !matches!(
-                err,
-                AddFavoriteError::EmptyName | AddFavoriteError::NameTooLong
-            )
-        })
-        .map(|err| err.to_string());
+    let (name_error, channel_error) = match state.add_error {
+        Some(err @ (AddFavoriteError::EmptyName | AddFavoriteError::NameTooLong)) => {
+            (Some(err.to_string()), None)
+        }
+        Some(err) => (None, Some(err.to_string())),
+        None => (None, None),
+    };
 
     let name_field = Field::new()
         .label("Display Name")
@@ -1090,7 +1112,7 @@ fn build_add_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         .child(
             Button::new("Cancel")
                 .variant(ButtonVariant::Neutral)
-                .on_press(|s: &mut State| s.close_add_dialog())
+                .on_press(|s: &mut State, tx: &mut Tx| s.close_add_dialog(tx))
                 .build(k)
                 .key("add-cancel-btn"),
         )
@@ -1110,6 +1132,6 @@ fn build_add_dialog(state: &State, k: &Kit, layer: &mut Vec<El>) {
         .body_padded(true)
         .child(form)
         .footer(footer)
-        .on_close(|s: &mut State| s.close_add_dialog())
+        .on_close_tx(|s: &mut State, tx: &mut Tx| s.close_add_dialog(tx))
         .build(k, layer);
 }

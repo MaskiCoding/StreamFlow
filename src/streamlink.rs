@@ -210,6 +210,10 @@ impl StreamSession {
         self.inner.pid
     }
 
+    pub fn has_exited(&self) -> bool {
+        is_exited(&self.inner)
+    }
+
     pub fn stop(&self) {
         if self.inner.stopped.swap(true, Ordering::SeqCst) || is_exited(&self.inner) {
             return;

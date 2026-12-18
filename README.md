@@ -53,7 +53,7 @@ The binary is written to `target/release/streamflow` (`target/release/streamflow
 1. Type a Twitch username (for example `shroud`) or channel URL and pick a quality (`best`, `1080p`, `720p`, `480p`, `360p`, `160p`, or `worst`).
 2. Press Enter or click **Watch Stream**. StreamFlow shows whether ad blocking is active and turns the button into **Stop Stream**.
 3. Click an empty **+** slot to save a favorite. Click a saved slot to switch to it, or right-click a slot to remove it.
-4. Click **Check Streams** to refresh Online, Offline, and Unknown status for all saved slots.
+4. Click **Check Streams** to refresh Online, Offline, and Unknown status for all saved slots. A slot marked Offline requires **Check Streams** before it can start.
 5. Close VLC or click **Stop Stream** to end only the stream StreamFlow started and return the window to Idle.
 
 Settings and favorites are stored in your OS app data directory under `StreamFlow-Tauri/settings.json`.

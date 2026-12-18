@@ -150,6 +150,18 @@ fn exiting_streamlink_emits_playing_then_ended() -> Result<(), String> {
 }
 
 #[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    use std::process::{Command, Stdio};
+
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[cfg(unix)]
 #[test]
 fn stop_kills_only_child_process_group_and_leaves_control_process_alive() -> Result<(), String> {
     use std::process::{Command, Stdio};
@@ -218,18 +230,8 @@ fn stop_kills_only_child_process_group_and_leaves_control_process_alive() -> Res
     let mut child_alive = true;
     let mut grandchild_alive = true;
     while Instant::now() < deadline {
-        child_alive = Command::new("kill")
-            .args(["-0", &child_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
-        grandchild_alive = Command::new("kill")
-            .args(["-0", &grandchild_pid.to_string()])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success());
+        child_alive = pid_alive(child_pid);
+        grandchild_alive = pid_alive(grandchild_pid);
         if !child_alive && !grandchild_alive {
             break;
         }
@@ -248,6 +250,100 @@ fn stop_kills_only_child_process_group_and_leaves_control_process_alive() -> Res
     assert!(
         control_exited.is_none(),
         "unrelated control process was killed"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn quit_after_stop_waits_for_stopped_process_group_to_exit() -> Result<(), String> {
+    use std::thread;
+
+    use rune::{Env, QuitReason, QuitResponse};
+    use streamflow::app::{State, WINDOW_SIZE, build_app_with};
+    use streamflow::settings::Settings;
+
+    let dir = test_script_dir("quit-after-stop")?;
+    let child_pid_file = dir.join("child.pid");
+    let grandchild_pid_file = dir.join("grandchild.pid");
+    let child_pid_str = child_pid_file.to_str().ok_or("utf8 path")?;
+    let grandchild_pid_str = grandchild_pid_file.to_str().ok_or("utf8 path")?;
+
+    let script = write_fake_bin(
+        &dir,
+        "stubborn-streamlink",
+        &format!(
+            "trap '' TERM\necho $$ > '{child_pid_str}'\nsleep 60 &\necho $! > '{grandchild_pid_str}'\necho '[cli][info] Starting player: fake-vlc'\nwait"
+        ),
+        "",
+    )?;
+
+    let app = build_app_with(
+        Settings::default(),
+        Some(dir.join("settings.json")),
+        script.to_str().ok_or("utf8 path")?.to_owned(),
+        None,
+    );
+    let handle = app.handle();
+    let mut rt = app.headless_runtime(WINDOW_SIZE, Env::new(false, 1.0));
+    rt.frame(0.0);
+
+    handle.update(|state, tx| {
+        state.apply_probe(
+            StreamlinkCaps::Available {
+                supports_proxy: false,
+            },
+            tx,
+        );
+    });
+    rt.frame(1.0 / 60.0);
+
+    let channel = Channel::parse("shroud").ok_or("parse channel")?;
+    handle.update(move |state, tx| state.start_channel(channel, tx));
+    rt.frame(1.0 / 60.0);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !rt.state.playback.is_playing() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.state.playback.is_playing());
+
+    let child_pid = fs::read_to_string(&child_pid_file)
+        .map_err(|err| err.to_string())?
+        .trim()
+        .parse::<u32>()
+        .map_err(|err| err.to_string())?;
+    let grandchild_pid = fs::read_to_string(&grandchild_pid_file)
+        .map_err(|err| err.to_string())?
+        .trim()
+        .parse::<u32>()
+        .map_err(|err| err.to_string())?;
+
+    handle.update(State::stop_stream);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.playback.is_idle());
+
+    assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Quit);
+
+    let child_alive = pid_alive(child_pid);
+    let reap_deadline = Instant::now() + Duration::from_secs(1);
+    let mut grandchild_alive = true;
+    while Instant::now() < reap_deadline {
+        grandchild_alive = pid_alive(grandchild_pid);
+        if !grandchild_alive {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    assert!(
+        !child_alive,
+        "stopped child {child_pid} was still alive when quit returned"
+    );
+    assert!(
+        !grandchild_alive,
+        "stopped grandchild {grandchild_pid} was still alive when quit returned"
     );
     Ok(())
 }
