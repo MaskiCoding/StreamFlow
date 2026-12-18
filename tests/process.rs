@@ -1,61 +1,22 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use common::FakeBinDir;
 use streamflow::streamlink::{StreamEvent, StreamSession, StreamlinkCaps, probe};
 use streamflow::twitch::Channel;
 
-fn test_script_dir(tag: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("streamflow-proc-{tag}-{}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    Ok(dir)
-}
-
-#[cfg(unix)]
-fn write_fake_bin(
-    dir: &Path,
-    name: &str,
-    unix_body: &str,
-    _win_body: &str,
-) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let path = dir.join(name);
-    let content = format!("#!/bin/sh\n{unix_body}\n");
-    fs::write(&path, content).map_err(|err| err.to_string())?;
-    let mut perms = fs::metadata(&path)
-        .map_err(|err| err.to_string())?
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).map_err(|err| err.to_string())?;
-    Ok(path)
-}
-
-#[cfg(windows)]
-fn write_fake_bin(
-    dir: &Path,
-    name: &str,
-    _unix_body: &str,
-    win_body: &str,
-) -> Result<PathBuf, String> {
-    let path = dir.join(format!("{name}.cmd"));
-    let content = format!("@echo off\r\n{win_body}\r\n");
-    fs::write(&path, content).map_err(|err| err.to_string())?;
-    Ok(path)
-}
-
 #[test]
 fn probe_detects_stock_and_proxy_plugin_capabilities() -> Result<(), String> {
-    let dir = test_script_dir("probe")?;
-    let stock = write_fake_bin(
-        &dir,
+    let dir = FakeBinDir::new("proc-probe")?;
+    let stock = dir.write(
         "stock-streamlink",
         "echo 'usage: streamlink [OPTIONS] [URL] [STREAM]'",
         "echo usage: streamlink [OPTIONS] [URL] [STREAM]",
     )?;
-    let with_proxy = write_fake_bin(
-        &dir,
+    let with_proxy = dir.write(
         "proxy-streamlink",
         "echo '  --twitch-proxy-playlist URL'",
         "echo   --twitch-proxy-playlist URL",
@@ -81,9 +42,8 @@ fn probe_detects_stock_and_proxy_plugin_capabilities() -> Result<(), String> {
 
 #[test]
 fn failing_streamlink_emits_last_error_line() -> Result<(), String> {
-    let dir = test_script_dir("fail")?;
-    let script = write_fake_bin(
-        &dir,
+    let dir = FakeBinDir::new("proc-fail")?;
+    let script = dir.write(
         "fail-streamlink",
         "echo '[cli][info] Found matching plugin twitch'\necho 'error: No playable streams found on this URL: https://www.twitch.tv/shroud' >&2\nexit 1",
         "echo [cli][info] Found matching plugin twitch\r\necho error: No playable streams found on this URL: https://www.twitch.tv/shroud 1>&2\r\nexit /b 1",
@@ -91,7 +51,7 @@ fn failing_streamlink_emits_last_error_line() -> Result<(), String> {
 
     let channel = Channel::parse("shroud").ok_or("parse channel")?;
     let (tx, rx) = mpsc::channel();
-    let _session = StreamSession::start(
+    let session = StreamSession::start(
         script.to_str().ok_or("utf8 path")?,
         &channel,
         "best",
@@ -104,6 +64,7 @@ fn failing_streamlink_emits_last_error_line() -> Result<(), String> {
     let event = rx
         .recv_timeout(Duration::from_secs(5))
         .map_err(|err| format!("timed out waiting for failure event: {err}"))?;
+    session.stop_blocking();
     assert_eq!(
         event,
         StreamEvent::Failed(
@@ -115,9 +76,8 @@ fn failing_streamlink_emits_last_error_line() -> Result<(), String> {
 
 #[test]
 fn exiting_streamlink_emits_playing_then_ended() -> Result<(), String> {
-    let dir = test_script_dir("end")?;
-    let script = write_fake_bin(
-        &dir,
+    let dir = FakeBinDir::new("proc-end")?;
+    let script = dir.write(
         "end-streamlink",
         "echo '[cli][info] Starting player: vlc'\nsleep 0.1\nexit 0",
         "echo [cli][info] Starting player: vlc\r\nexit /b 0",
@@ -125,7 +85,7 @@ fn exiting_streamlink_emits_playing_then_ended() -> Result<(), String> {
 
     let channel = Channel::parse("shroud").ok_or("parse channel")?;
     let (tx, rx) = mpsc::channel();
-    let _session = StreamSession::start(
+    let session = StreamSession::start(
         script.to_str().ok_or("utf8 path")?,
         &channel,
         "best",
@@ -143,6 +103,7 @@ fn exiting_streamlink_emits_playing_then_ended() -> Result<(), String> {
             break;
         }
     }
+    session.stop_blocking();
 
     assert!(events.contains(&StreamEvent::Playing));
     assert_eq!(events.last(), Some(&StreamEvent::Ended));
@@ -167,12 +128,11 @@ fn stop_kills_only_child_process_group_and_leaves_control_process_alive() -> Res
     use std::process::{Command, Stdio};
     use std::thread;
 
-    let dir = test_script_dir("group-stop")?;
-    let grandchild_pid_file = dir.join("grandchild.pid");
+    let dir = FakeBinDir::new("proc-group-stop")?;
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
     let pid_file_str = grandchild_pid_file.to_str().ok_or("utf8 path")?;
 
-    let script = write_fake_bin(
-        &dir,
+    let script = dir.write(
         "long-streamlink",
         &format!(
             "trap '' TERM\nsleep 60 &\necho $! > '{pid_file_str}'\necho '[cli][info] Starting player: fake-vlc'\nwait"
@@ -237,6 +197,7 @@ fn stop_kills_only_child_process_group_and_leaves_control_process_alive() -> Res
         }
         thread::sleep(Duration::from_millis(25));
     }
+    session.stop_blocking();
     let control_exited = control.try_wait().map_err(|err| err.to_string())?;
 
     drop(control.kill());
@@ -263,14 +224,13 @@ fn quit_after_stop_waits_for_stopped_process_group_to_exit() -> Result<(), Strin
     use streamflow::app::{State, WINDOW_SIZE, build_app_with};
     use streamflow::settings::Settings;
 
-    let dir = test_script_dir("quit-after-stop")?;
-    let child_pid_file = dir.join("child.pid");
-    let grandchild_pid_file = dir.join("grandchild.pid");
+    let dir = FakeBinDir::new("proc-quit-after-stop")?;
+    let child_pid_file = dir.path().join("child.pid");
+    let grandchild_pid_file = dir.path().join("grandchild.pid");
     let child_pid_str = child_pid_file.to_str().ok_or("utf8 path")?;
     let grandchild_pid_str = grandchild_pid_file.to_str().ok_or("utf8 path")?;
 
-    let script = write_fake_bin(
-        &dir,
+    let script = dir.write(
         "stubborn-streamlink",
         &format!(
             "trap '' TERM\necho $$ > '{child_pid_str}'\nsleep 60 &\necho $! > '{grandchild_pid_str}'\necho '[cli][info] Starting player: fake-vlc'\nwait"
@@ -280,7 +240,7 @@ fn quit_after_stop_waits_for_stopped_process_group_to_exit() -> Result<(), Strin
 
     let app = build_app_with(
         Settings::default(),
-        Some(dir.join("settings.json")),
+        Some(dir.path().join("settings.json")),
         script.to_str().ok_or("utf8 path")?.to_owned(),
         None,
     );

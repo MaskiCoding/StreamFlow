@@ -11,6 +11,7 @@ StreamFlow is a native cross-platform Twitch launcher built on Rune (`anomalyco/
 - `src/twitch.rs`: `Channel` parser and batched Twitch GQL status query (`ureq`).
 - `src/streamlink.rs`: startup `streamlink --help` capability probe, pure argument builder, and process-group session lifecycle.
 - `src/settings.rs`: persisted `settings.json` schema (`StreamFlow-Tauri` data dir), favorite cap, and atomic saves.
+- `tests/common/mod.rs`: shared serialized fake-executable helper for process and UI tests.
 - `tests/ui.rs`: headless Rune runtime UI and `on_ready` probe tests.
 - `tests/process.rs`: fake-Streamlink subprocess error, exit, and process-group stop tests.
 - `tests/repo.rs`: repository contract tests (`CLAUDE.md` symlink and `just` recipes named here).

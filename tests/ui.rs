@@ -1,9 +1,12 @@
+mod common;
+
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use common::FakeBinDir;
+use rune::{Env, Key, KeyEvent, Mods, QuitReason, QuitResponse, Runtime};
 use streamflow::app::{NoticeKind, Playback, State, WINDOW_SIZE, build_app_with};
 use streamflow::settings::{
     AddFavoriteError, MAX_FAVORITE_NAME_LEN, SavedStream, Settings, StreamStatus,
@@ -17,39 +20,6 @@ fn temp_dir(tag: &str) -> PathBuf {
 
 fn temp_settings_path(tag: &str) -> PathBuf {
     temp_dir(tag).join("settings.json")
-}
-
-#[cfg(unix)]
-fn write_fake_streamlink(
-    dir: &Path,
-    name: &str,
-    unix_body: &str,
-    _win_body: &str,
-) -> Result<PathBuf, String> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    let path = dir.join(name);
-    fs::write(&path, format!("#!/bin/sh\n{unix_body}\n")).map_err(|err| err.to_string())?;
-    let mut perms = fs::metadata(&path)
-        .map_err(|err| err.to_string())?
-        .permissions();
-    perms.set_mode(0o755);
-    fs::set_permissions(&path, perms).map_err(|err| err.to_string())?;
-    Ok(path)
-}
-
-#[cfg(windows)]
-fn write_fake_streamlink(
-    dir: &Path,
-    name: &str,
-    _unix_body: &str,
-    win_body: &str,
-) -> Result<PathBuf, String> {
-    fs::create_dir_all(dir).map_err(|err| err.to_string())?;
-    let path = dir.join(format!("{name}.cmd"));
-    fs::write(&path, format!("@echo off\r\n{win_body}\r\n")).map_err(|err| err.to_string())?;
-    Ok(path)
 }
 
 fn type_text(rt: &mut Runtime<State>, text: &str) {
@@ -235,11 +205,11 @@ fn add_dialog_places_name_errors_under_name_field_and_keeps_notice_in_bounds() -
 }
 
 #[test]
-fn startup_probe_reports_missing_streamlink_on_ready() {
-    let settings_path = temp_settings_path("probe");
+fn startup_probe_reports_missing_streamlink_on_ready() -> Result<(), String> {
+    let dir = FakeBinDir::new("ui-probe")?;
     let app = build_app_with(
         Settings::default(),
-        Some(settings_path),
+        Some(dir.path().join("settings.json")),
         "/nonexistent/streamflow-missing-streamlink".to_owned(),
         None,
     );
@@ -260,6 +230,7 @@ fn startup_probe_reports_missing_streamlink_on_ready() {
         notice.kind == NoticeKind::Error && notice.text.contains("Streamlink not found")
     }));
     assert!(rt.find("notice").is_some());
+    Ok(())
 }
 
 #[test]
@@ -293,13 +264,8 @@ fn stale_session_exit_event_is_ignored() -> Result<(), String> {
 
 #[test]
 fn refuses_offline_favorite_and_waits_for_streamlink_playing_evidence() -> Result<(), String> {
-    let dir = temp_dir("offline-and-start");
-    let fake_bin = write_fake_streamlink(
-        &dir,
-        "quiet-streamlink",
-        "sleep 5",
-        "ping -n 6 127.0.0.1 >nul",
-    )?;
+    let dir = FakeBinDir::new("ui-offline-and-start")?;
+    let fake_bin = dir.write("quiet-streamlink", "sleep 5", "ping -n 6 127.0.0.1 >nul")?;
     let mut settings = Settings::default();
     settings.quick_streams.push(SavedStream {
         name: "Summit1g".to_owned(),
@@ -309,7 +275,7 @@ fn refuses_offline_favorite_and_waits_for_streamlink_playing_evidence() -> Resul
     });
     let app = build_app_with(
         settings,
-        Some(dir.join("settings.json")),
+        Some(dir.path().join("settings.json")),
         fake_bin.to_str().ok_or("utf8 path")?.to_owned(),
         None,
     );
@@ -353,21 +319,17 @@ fn refuses_offline_favorite_and_waits_for_streamlink_playing_evidence() -> Resul
     handle.update(State::stop_stream);
     rt.frame(1.0 / 60.0);
     assert!(rt.state.playback.is_idle());
+    assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Quit);
     Ok(())
 }
 
 #[test]
 fn start_before_probe_defers_until_probe_and_enables_proxy() -> Result<(), String> {
-    let dir = temp_dir("probe-race");
-    let fake_bin = write_fake_streamlink(
-        &dir,
-        "proxy-streamlink",
-        "sleep 5",
-        "ping -n 6 127.0.0.1 >nul",
-    )?;
+    let dir = FakeBinDir::new("ui-probe-race")?;
+    let fake_bin = dir.write("proxy-streamlink", "sleep 5", "ping -n 6 127.0.0.1 >nul")?;
     let app = build_app_with(
         Settings::default(),
-        Some(dir.join("settings.json")),
+        Some(dir.path().join("settings.json")),
         fake_bin.to_str().ok_or("utf8 path")?.to_owned(),
         None,
     );
@@ -401,6 +363,7 @@ fn start_before_probe_defers_until_probe_and_enables_proxy() -> Result<(), Strin
 
     handle.update(State::stop_stream);
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.request_quit(QuitReason::User), QuitResponse::Quit);
     Ok(())
 }
 
