@@ -1,305 +1,77 @@
-name: CI/CD
+name: ci
 
 on:
-  push:
-    branches: [main]
-    tags: ['v*.*.*']
   pull_request:
+  push:
     branches: [main]
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_BACKTRACE: 1
+  CARGO_INCREMENTAL: "0"
 
 jobs:
-  # Auto-fix formatting and commit changes
-  auto-fix:
-    name: Auto-fix Formatting
+  lint:
     runs-on: ubuntu-latest
-    if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ref: ${{ github.head_ref || github.ref_name }}
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
         with:
-          node-version: '20'
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Rust Components
-        run: rustup component add rustfmt
-
-      - name: Fix Frontend Formatting
-        run: npx --yes prettier@3.2.5 --write "src/**/*.{js,css,html}"
-
-      - name: Fix Rust Formatting
-        working-directory: src-tauri
-        run: cargo fmt --all
-
-      - name: Commit and Push Changes
+          tool: cargo-machete@0.9.2,typos@1.51.1,taplo@0.10.0
+      - name: Install actionlint
         run: |
-          git config --local user.email "github-actions[bot]@users.noreply.github.com"
-          git config --local user.name "github-actions[bot]"
-          git add -A
-          if git diff --staged --quiet; then
-            echo "No formatting changes needed"
-          else
-            git commit -m "style: auto-fix formatting [skip ci]"
-            git push
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64 sum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8 ;;
+            ARM64) arch=arm64 sum=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6 ;;
+            *) echo "actionlint: no pinned binary for $RUNNER_ARCH" >&2; exit 1 ;;
+          esac
+          dir="$RUNNER_TOOL_CACHE/actionlint/1.7.12/$arch"
+          if [ ! -x "$dir/actionlint" ]; then
+            curl -sSfLo "$RUNNER_TEMP/actionlint.tar.gz" "https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_$arch.tar.gz"
+            echo "$sum  $RUNNER_TEMP/actionlint.tar.gz" | sha256sum -c -
+            tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+            mkdir -p "$dir"
+            mv "$RUNNER_TEMP/actionlint" "$dir/actionlint"
           fi
+          "$dir/actionlint" -color
+      - run: typos
+      - run: cargo fmt --check
+      - run: taplo fmt --check
+      - run: sh scripts/check-comments.sh
+      - run: cargo machete
+      - run: cargo clippy --all-targets --locked -- -D warnings
 
-  # Code quality checks (runs after auto-fix or on PRs)
-  code-quality:
-    name: Code Quality
-    runs-on: windows-latest
-    needs: [auto-fix]
-    if: always() && (needs.auto-fix.result == 'success' || needs.auto-fix.result == 'skipped')
-    defaults:
-      run:
-        working-directory: src-tauri
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
-          fetch-depth: 0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Setup Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - name: Install Dependencies
-        run: |
-          rustup component add rustfmt
-          rustup component add clippy
-
-      - name: Check Formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy -- -D warnings
-
-  # Build and test
-  build:
-    name: Build and Test
-    runs-on: windows-latest
-    needs: [code-quality]
-    defaults:
-      run:
-        working-directory: src-tauri
-    
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ github.ref_name }}
-          fetch-depth: 0
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Setup Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-
-      - name: Build Debug
-        run: cargo build --target x86_64-pc-windows-msvc --verbose
-
-      - name: Run Tests
-        run: cargo test --target x86_64-pc-windows-msvc --verbose
-
-      - name: Build Release
-        run: cargo build --release --target x86_64-pc-windows-msvc --verbose
-
-  # Create release builds
-  release:
-    name: Create Release Artifacts
-    runs-on: windows-latest
-    needs: [code-quality, build]
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    outputs:
-      release_version: ${{ steps.version.outputs.release_version }}
-    steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Setup Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          key: release
-
-      - name: Set Version Info
-        id: version
-        shell: pwsh
-        env:
-          FULL_SHA: ${{ github.sha }}
-        run: |
-          $BUILD_DATE = Get-Date -Format 'yyyyMMdd'
-          $SHORT_SHA = $env:FULL_SHA.Substring(0, 7)
-          $RELEASE_VERSION = "${BUILD_DATE}.${SHORT_SHA}"
-          echo "BUILD_DATE=$BUILD_DATE" >> $env:GITHUB_ENV
-          echo "RELEASE_VERSION=$RELEASE_VERSION" >> $env:GITHUB_ENV
-          echo "release_version=$RELEASE_VERSION" >> $env:GITHUB_OUTPUT
-          echo "Version: $RELEASE_VERSION"
-
-      - name: Build Release
-        working-directory: src-tauri
-        run: cargo build --release --target x86_64-pc-windows-msvc
-
-      - name: Create Release Archive
-        shell: pwsh
-        run: |
-          # Create release directory
-          New-Item -ItemType Directory -Path "release" -Force
-          
-          # Copy the executable
-          Copy-Item "src-tauri\target\x86_64-pc-windows-msvc\release\streamflow-tauri.exe" -Destination "release\"
-
-      - name: Upload Release Artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: streamflow-tauri-windows-${{ steps.version.outputs.release_version }}
-          path: release/streamflow-tauri.exe
-          retention-days: 30
-
-  # Update rolling release
-  rolling-release:
-    name: Update Rolling Release
-    runs-on: ubuntu-latest
-    needs: release
-    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
-    permissions:
-      contents: write
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     env:
-      RELEASE_VERSION: ${{ needs.release.outputs.release_version }}
+      CARGO_BUILD_JOBS: "2"
     steps:
-      - name: Download Release Artifacts
-        uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          path: artifacts
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo test --locked
+      - run: cargo build --release --locked
 
-      - name: Prepare Release Assets
-        run: |
-          # Find the streamflow artifact directory specifically
-          ARTIFACT_DIR=$(ls -d artifacts/streamflow-tauri-windows-*/ | head -1)
-          
-          # Find the exe file inside
-          EXE_FILE=$(find "$ARTIFACT_DIR" -name "*.exe" | head -1)
-          
-          # Move to root for upload
-          mv "$EXE_FILE" "streamflow-tauri.exe"
-          
-          # Generate checksums
-          sha256sum "streamflow-tauri.exe" > "streamflow-tauri.exe.sha256"
-
-      - name: Create/Update Rolling Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: Rolling Release (${{ env.RELEASE_VERSION }})
-          tag_name: rolling
-          make_latest: true
-          prerelease: false
-          body: |
-            🚀 **StreamFlow-Tauri Rolling Release**
-            
-            This is the latest rolling release of StreamFlow-Tauri, built automatically on every commit to main.
-            
-            **Version:** ${{ env.RELEASE_VERSION }}
-            **Commit:** ${{ github.sha }}
-            **Workflow:** ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-            
-            ## Installation
-            1. Download `streamflow-tauri.exe`
-            2. Run it directly - no installation needed!
-            
-            ## What's New
-            - Improved Rust-native architecture following Dorion patterns
-            - Enhanced error handling and configuration management
-            - Better process management and cleanup
-            - Modern modular codebase structure
-            
-          files: |
-            streamflow-tauri.exe
-            streamflow-tauri.exe.sha256
-          generate_release_notes: false
-
-  # Versioned release (triggered by v*.*.* tags)
-  versioned-release:
-    name: Create Versioned Release
-    runs-on: windows-latest
-    needs: [code-quality, build]
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
+  ci-ok:
+    if: always()
+    needs: [lint, build-and-test]
+    runs-on: ubuntu-latest
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Setup Rust Cache
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri
-          key: versioned-release
-
-      - name: Get Version from Tag
-        id: tag
-        shell: pwsh
-        run: |
-          $TAG = "${{ github.ref_name }}"
-          $VERSION = $TAG -replace '^v', ''
-          echo "version=$VERSION" >> $env:GITHUB_OUTPUT
-          echo "tag=$TAG" >> $env:GITHUB_OUTPUT
-          echo "Version: $VERSION"
-
-      - name: Build Release
-        working-directory: src-tauri
-        run: cargo build --release --target x86_64-pc-windows-msvc
-
-      - name: Prepare Release
-        shell: pwsh
-        run: |
-          # Copy executable with versioned name
-          Copy-Item "src-tauri\target\x86_64-pc-windows-msvc\release\streamflow-tauri.exe" -Destination "streamflow-tauri-${{ steps.tag.outputs.version }}.exe"
-          
-          # Generate checksum
-          $hash = Get-FileHash -Path "streamflow-tauri-${{ steps.tag.outputs.version }}.exe" -Algorithm SHA256
-          "$($hash.Algorithm): $($hash.Hash)" | Out-File -FilePath "streamflow-tauri-${{ steps.tag.outputs.version }}.exe.sha256"
-
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          name: StreamFlow ${{ steps.tag.outputs.tag }}
-          tag_name: ${{ github.ref_name }}
-          make_latest: true
-          prerelease: false
-          generate_release_notes: true
-          files: |
-            streamflow-tauri-${{ steps.tag.outputs.version }}.exe
-            streamflow-tauri-${{ steps.tag.outputs.version }}.exe.sha256
+      - if: needs.lint.result != 'success' || needs.build-and-test.result != 'success'
+        run: exit 1
