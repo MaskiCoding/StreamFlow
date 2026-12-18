@@ -112,3 +112,10 @@ opt-level = 0
 
 [profile.test.package.rune-kit-core]
 opt-level = 0
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
