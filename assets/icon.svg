@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+<linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a1d2e"/><stop offset="1" stop-color="#2a1d2e"/></linearGradient>
+<linearGradient id="ghost" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fdfbfd"/><stop offset="1" stop-color="#e4daf5"/></linearGradient>
+<filter id="shadow" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#2a1d2e" flood-opacity="0.22"/></filter>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#tile)" filter="url(#shadow)"/>
+<g transform="translate(512 512) scale(1.1) translate(-512 -512)">
+<path d="M306 461.67 A206 206 0 0 1 718 461.67 L718 711.67 A68.67 68.67 0 0 1 580.67 711.67 A68.67 68.67 0 0 1 443.33 711.67 A68.67 68.67 0 0 1 306 711.67 Z" fill="url(#ghost)"/>
+<circle cx="428" cy="427.67" r="38" fill="#2a1d2e"/>
+<circle cx="596" cy="427.67" r="38" fill="#2a1d2e"/>
+<polygon points="482,543.67 482,643.67 572,593.67" fill="#7a5fd0" stroke="#7a5fd0" stroke-width="36" stroke-linejoin="round"/>
+</g>
+</svg>
